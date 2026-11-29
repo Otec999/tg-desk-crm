@@ -9,9 +9,10 @@ Security posture
   neutralised here: the version probe error is silenced and the 72-byte cap is
   applied **before** the backend, so hashing is deterministic on bcrypt 4.0.1
   (the pinned version) and on any newer release.
-* JWTs come from ``python-jose`` (HS256, ``BACKEND_SECRET_KEY``). Every failure
+* JWTs come from **PyJWT** (HS256, ``BACKEND_SECRET_KEY``). Every failure
   mode — bad signature, expiry, wrong ``typ``, malformed claims — is converted
   into :class:`InvalidTokenError` so routers can answer a uniform 401.
+  (Migrated off ``python-jose`` 3.3.0 — audit H19 / known CVEs.)
 * Tokens are never logged. Username lookups are exact-match (no ``LIKE``), and
   the "user missing" and "wrong password" paths deliberately produce the same
   error message to avoid account enumeration.
@@ -26,14 +27,16 @@ import warnings
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Any, Final
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError, jwt
+import jwt
+from jwt.exceptions import InvalidTokenError as JWTError
 from passlib.context import CryptContext
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 
 from app.enums import OperatorRole
+from app.session_cookie import CW_UID_HEADER, SESSION_COOKIE
 from app.utils import utcnow
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime here
@@ -55,7 +58,9 @@ __all__ = [
     "create_admin_token",
     "decode_access_token",
     "decode_admin_token",
+    "extract_request_token",
     "get_current_operator",
+    "get_token_payload",
     "hash_password",
     "is_active_operator",
     "require_admin",
@@ -167,6 +172,10 @@ class TokenPayload(BaseModel):
     #: ``"operator"`` for desk tokens, ``"admin"`` for admin-panel tokens. Defaults
     #: to ``"operator"`` so tokens minted before the claim existed keep working.
     scope: str = OPERATOR_SCOPE
+    #: Chatwoot uid the token was minted for (E2). Compared to ``X-Chatwoot-Uid``
+    #: when the shell publishes the live uid — a stolen JWT cannot ride another
+    #: operator's Chatwoot session. Older tokens omit the claim (``None``).
+    cw_uid: str | None = None
 
     @property
     def is_supervisor(self) -> bool:
@@ -312,14 +321,17 @@ def create_access_token(
     username: str,
     role: str,
     expires_minutes: int | None = None,
+    cw_uid: str | None = None,
 ) -> str:
     """Create a signed HS256 access token.
 
     Claims: ``sub`` (operator id as a string, per RFC 7519), ``username``,
-    ``role``, ``scope="operator"``, ``iat``, ``exp``, ``typ="access"``.
+    ``role``, ``scope="operator"``, ``cw_uid`` (Chatwoot binding, E2), ``iat``,
+    ``exp``, ``typ="access"``.
     """
     now = utcnow()
     lifetime = timedelta(minutes=_resolve_expiry_minutes(expires_minutes))
+    bound = (cw_uid or "").strip().lower()
     claims: dict[str, Any] = {
         "sub": str(subject),
         "username": username,
@@ -329,6 +341,8 @@ def create_access_token(
         "exp": int((now + lifetime).timestamp()),
         "typ": "access",
     }
+    if bound:
+        claims["cw_uid"] = bound
     return jwt.encode(claims, _secret_key(), algorithm=ALGORITHM)
 
 
@@ -399,7 +413,7 @@ def decode_access_token(token: str) -> TokenPayload:
         )
     except JWTError as exc:
         raise InvalidTokenError("invalid or expired token") from exc
-    except Exception as exc:  # noqa: BLE001 - jose can raise non-JWTError on odd input
+    except Exception as exc:  # noqa: BLE001 - PyJWT can raise non-JWTError on odd input
         raise InvalidTokenError("invalid token") from exc
 
     if claims.get("typ") != "access":
@@ -411,12 +425,15 @@ def decode_access_token(token: str) -> TokenPayload:
         raise InvalidTokenError("invalid token subject") from exc
     raw_scope = claims.get("scope")
     scope = str(raw_scope).strip() if raw_scope is not None else OPERATOR_SCOPE
+    raw_cw = claims.get("cw_uid")
+    cw_uid = str(raw_cw).strip().lower() if raw_cw else None
     try:
         return TokenPayload(
             id=operator_id,
             username=str(claims.get("username") or ""),
             role=str(claims.get("role") or OperatorRole.OPERATOR.value),
             scope=scope or OPERATOR_SCOPE,
+            cw_uid=cw_uid or None,
         )
     except ValidationError as exc:
         raise InvalidTokenError("invalid token claims") from exc
@@ -457,27 +474,82 @@ _UNAUTHENTICATED = HTTPException(
 )
 
 
-async def get_current_operator(
+def extract_request_token(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> str | None:
+    """Bearer header first, then the HttpOnly session cookie."""
+    if credentials is not None and credentials.credentials:
+        if (credentials.scheme or "").lower() == "bearer":
+            return credentials.credentials
+    cookie = request.cookies.get(SESSION_COOKIE)
+    if cookie and str(cookie).strip():
+        return str(cookie).strip()
+    return None
+
+
+def _assert_cw_uid_binding(request: Request, payload: TokenPayload) -> None:
+    """Reject a JWT whose ``cw_uid`` does not match the shell-published Chatwoot uid.
+
+    SSO-minted tokens carry ``cw_uid``. When present, the matching
+    ``X-Chatwoot-Uid`` header is **required** — omitting it used to skip the
+    check and let a stolen JWT ride any client.
+    """
+    bound = (getattr(payload, "cw_uid", None) or "").strip().lower()
+    if not bound:
+        return
+    presented = (request.headers.get(CW_UID_HEADER) or "").strip().lower()
+    if not presented or presented != bound:
+        logger.info(
+            "desk endpoint refused: cw_uid missing/mismatch for operator id=%s",
+            getattr(payload, "id", "?"),
+        )
+        raise _UNAUTHENTICATED
+
+
+async def get_token_payload(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+) -> TokenPayload:
+    """Decode the desk JWT from Bearer or the HttpOnly cookie; enforce cw_uid binding."""
+    token = extract_request_token(request, credentials)
+    if not token:
+        raise _UNAUTHENTICATED
+    try:
+        payload = decode_access_token(token)
+    except InvalidTokenError:
+        raise _UNAUTHENTICATED from None
+
+    if getattr(payload, "scope", OPERATOR_SCOPE) != OPERATOR_SCOPE:
+        logger.info(
+            "desk endpoint refused for %r-scope token (operator id=%s)",
+            getattr(payload, "scope", None),
+            getattr(payload, "id", "?"),
+        )
+        raise _UNAUTHENTICATED from None
+
+    _assert_cw_uid_binding(request, payload)
+    # Stash for handlers that need the raw JWT (e.g. cookie refresh) without a second parse.
+    request.state.tgdesk_token = token
+    request.state.tgdesk_payload = payload
+    return payload
+
+
+async def get_current_operator(
+    request: Request,
+    payload: TokenPayload = Depends(get_token_payload),
     db: Any = DBDependency,
 ) -> Any:
     """Resolve the authenticated :class:`~app.models.Operator` for this request.
 
-    Returns 401 when the ``Authorization`` header is absent, non-bearer or carries
-    an invalid/expired token, and 403 when the token is valid but the operator row
-    no longer exists (deleted or revoked).
+    Accepts ``Authorization: Bearer`` **or** the HttpOnly ``tgdesk_session`` cookie.
+    Returns 401 when neither carries a valid operator-scope token, and 403 when the
+    token is valid but the operator row is missing or deactivated.
     """
-    if credentials is None or not credentials.credentials:
+    del request  # binding already applied in get_token_payload
+    # Defense in depth: also refuse when called with a pre-built payload (tests / media).
+    if getattr(payload, "scope", OPERATOR_SCOPE) != OPERATOR_SCOPE:
         raise _UNAUTHENTICATED
-    if (credentials.scheme or "").lower() != "bearer":
-        raise _UNAUTHENTICATED
-    try:
-        payload = decode_access_token(credentials.credentials)
-    except InvalidTokenError:
-        raise _UNAUTHENTICATED from None
-
-    # Local import: keeps ``app.models`` (and with it SQLAlchemy mapping setup)
-    # off this module's import-time graph.
     from app.models import Operator
 
     result = await db.execute(select(Operator).where(Operator.id == payload.id).limit(1))
@@ -488,22 +560,32 @@ async def get_current_operator(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Operator no longer exists",
         )
+    if not is_active_operator(operator):
+        logger.info("desk endpoint refused for deactivated operator id=%s", payload.id)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Учётная запись деактивирована",
+        )
     return operator
 
 
 async def require_supervisor(operator: Any = Depends(get_current_operator)) -> Any:
-    """Allow only supervisors through (403 otherwise)."""
+    """Allow supervisors **and** admins through (403 otherwise).
+
+    N-11: the desk "supervisor" gates (broadcast, assign-anyone) must not
+    exclude ADMIN — ``is_privileged`` already means admin-panel access for
+    both roles; the HTTP dependency must match.
+    """
+    if bool(getattr(operator, "is_privileged", False)):
+        return operator
     role = getattr(operator, "role", None)
-    is_supervisor = getattr(operator, "is_supervisor", None)
-    allowed = bool(is_supervisor) if isinstance(is_supervisor, bool) else (
-        role == OperatorRole.SUPERVISOR.value
+    role_value = getattr(role, "value", role)
+    if role_value in (OperatorRole.SUPERVISOR.value, OperatorRole.ADMIN.value):
+        return operator
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Supervisor privileges required",
     )
-    if not allowed:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Supervisor privileges required",
-        )
-    return operator
 
 
 # ---------------------------------------------------------------------------

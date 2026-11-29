@@ -12,19 +12,12 @@ method + path                                   behaviour
 router: it creates a message *and* its attachment, so the transaction belongs
 there. This module only reads.
 
-Authentication — header first, query parameter as a fallback
--------------------------------------------------------------
-Every route requires a valid access token. ``<img src="...">``, ``<audio>`` and
-``<video>`` cannot send an ``Authorization`` header, so ``GET /api/media/{id}``
-also accepts ``?token=<access_token>``. The header always wins when both are
-present, so a normal ``fetch`` with a bearer header keeps working unchanged:
-
-1. ``Authorization: Bearer <jwt>`` — the standard path (``app.security.bearer``);
-2. ``?token=<jwt>`` — only consulted when the header is absent or does not carry
-   a usable bearer credential.
-
-Both paths run through the very same ``get_current_operator`` pipeline, so an
-unknown, revoked or expired token is rejected identically (``401``).
+Authentication
+--------------
+Every route requires a valid access token via ``Authorization: Bearer`` or the
+HttpOnly ``tgdesk_session`` cookie. Query ``?token=`` is intentionally rejected
+(JWT must not appear in URLs / proxy logs). The SPA loads media with
+``fetch`` + blob URLs (``authMedia.ts``).
 """
 
 from __future__ import annotations
@@ -33,7 +26,7 @@ import logging
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,8 +34,9 @@ from app.database import get_db
 from app.models import GroupMessage, MediaAttachment, Operator
 from app.routers._common import not_found
 from app.schemas import AttachmentListOut
-from app.security import bearer, get_current_operator, is_active_operator
+from app.security import get_current_operator, is_active_operator
 from app.services import media as media_service
+from app.services.link_preview import LinkPreviewError, fetch_pdf_bytes
 
 logger = logging.getLogger("tgdesk.media")
 
@@ -51,44 +45,33 @@ router = APIRouter(tags=["media"])
 #: Query values that select the generated preview instead of the original file.
 THUMBNAIL_VARIANTS: frozenset[str] = frozenset({"thumb", "thumbnail"})
 
-#: Caching policy for attachment bytes: private, must be revalidated, never stored
-#: by a shared proxy (the URL can carry the bearer token in ``?token=``).
+#: Caching policy for attachment bytes: private, must be revalidated.
 MEDIA_CACHE_CONTROL: str = "private, max-age=0, must-revalidate"
 
 
 # ---------------------------------------------------------------------------
-# Authentication: header first, ``?token=`` fallback
+# Authentication: Bearer header or HttpOnly cookie only
 # ---------------------------------------------------------------------------
 
 
 async def current_operator_for_media(
     request: Request,
-    token: Annotated[str | None, Query(description="Access token (fallback для <img src>)")] = None,
     db: AsyncSession = Depends(get_db),
 ) -> Operator:
-    """Resolve the operator from the ``Authorization`` header, else from ``?token=``.
-
-    ``<img src>`` cannot attach request headers, so media reads also accept the token as
-    a query parameter. The header always wins when it is present and valid; otherwise the
-    query token is validated by exactly the same code path, so both sources share one
-    policy (expiry, revocation, inactive operator).
-    """
+    """Resolve the operator from Bearer or the HttpOnly session cookie."""
     from fastapi.security import HTTPAuthorizationCredentials  # noqa: PLC0415 - local import
 
-    raw_credential: str | None = None
+    from app.security import extract_request_token, get_token_payload  # noqa: PLC0415
 
     header = request.headers.get("authorization")
+    credentials: HTTPAuthorizationCredentials | None = None
     if header:
         scheme, _, value = header.partition(" ")
         candidate = value.strip() if scheme.lower() == "bearer" else header.strip()
         if candidate:
-            raw_credential = candidate
+            credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=candidate)
 
-    if raw_credential is None:
-        raw_credential = (token or "").strip()
-        if raw_credential.lower().startswith("bearer "):
-            raw_credential = raw_credential[7:].strip()
-
+    raw_credential = extract_request_token(request, credentials)
     if not raw_credential:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -96,11 +79,9 @@ async def current_operator_for_media(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=raw_credential)
-    resolved: Operator = await get_current_operator(credentials=credentials, db=db)
-    # ``get_current_operator`` only proves the token is ours and its row exists. A
-    # deactivated account must lose access to stored client files at the same moment
-    # it loses the desk (``security.require_admin`` re-checks this on every call too).
+    bearer_creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials=raw_credential)
+    payload = await get_token_payload(request, bearer_creds)
+    resolved: Operator = await get_current_operator(request, payload, db)
     if not is_active_operator(resolved):
         logger.info(
             "media access refused for deactivated operator id=%s", getattr(resolved, "id", "?")
@@ -124,6 +105,27 @@ async def _ensure_message_exists(db: AsyncSession, message_id: int) -> None:
     ).scalar_one_or_none()
     if exists is None:
         raise not_found(f"Сообщение {message_id} не найдено")
+
+
+async def _ensure_chat_access(
+    db: AsyncSession, *, message_id: int | None = None, attachment: MediaAttachment | None = None, operator: Any
+) -> None:
+    """S-5: attachment bytes/rows of a private «Коллеги» chat belong to its members.
+
+    ``GET /messages/{id}/attachments`` and ``GET /media/{id}`` used to prove only
+    that the caller was authenticated; attachment ids are sequential, so any
+    operator could enumerate and download files of colleague conversations they
+    were not a member of. Merchant chat media stays open to every operator.
+    """
+    from app.routers._common import assert_chat_access
+    from app.routers.chats import get_chat
+
+    resolved_message_id = int(message_id) if message_id is not None else int(getattr(attachment, "message_id", 0))
+    message = await db.get(GroupMessage, resolved_message_id)
+    if message is None:
+        raise not_found(f"Сообщение {resolved_message_id} не найдено")
+    chat = await get_chat(db, int(message.chat_id))
+    await assert_chat_access(db, chat, operator)
 
 
 async def get_attachment(db: AsyncSession, attachment_id: int) -> MediaAttachment:
@@ -159,6 +161,7 @@ async def list_message_attachments(
 ) -> AttachmentListOut:
     """Return ``{items: AttachmentOut[]}`` in insertion order (§3.1)."""
     await _ensure_message_exists(db, message_id)
+    await _ensure_chat_access(db, message_id=message_id, operator=operator)
     rows = await media_service.list_attachments(db, message_id)
     logger.debug(
         "оператор %s запросил вложения сообщения %s (%d шт.)",
@@ -167,6 +170,51 @@ async def list_message_attachments(
         len(rows),
     )
     return AttachmentListOut(items=[media_service.attachment_to_out(row) for row in rows])
+
+
+@router.get(
+    "/media/link-preview/pdf",
+    summary="Proxy an external PDF for same-origin / blob iframe preview",
+    responses={
+        200: {"content": {"application/pdf": {}}, "description": "PDF bytes"},
+        400: {"description": "URL rejected or body is not a PDF"},
+        401: {"description": "Missing or invalid access token"},
+        502: {"description": "Upstream PDF fetch failed"},
+    },
+)
+async def preview_external_pdf(
+    operator: Annotated[Operator, Depends(current_operator_for_media)],
+    url: Annotated[str, Query(min_length=8, max_length=2048, description="https PDF URL")],
+) -> Response:
+    """Fetch a public PDF through the API so the SPA can iframe a ``blob:`` URL.
+
+    Chrome blocks its PDF viewer in sandboxed frames and many CDNs send
+    ``X-Frame-Options``, so direct embeds fail. Same-origin ``blob:`` iframes
+    work. SSRF guards live in :mod:`app.services.link_preview`.
+    """
+    _ = operator  # auth gate only — any active desk operator may preview
+    try:
+        body, filename = await fetch_pdf_bytes(url)
+    except LinkPreviewError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 — map unexpected upstream faults
+        logger.warning("pdf link-preview failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Не удалось получить PDF",
+        ) from exc
+
+    safe_name = filename.replace('"', "").replace("\n", " ")[:180] or "document.pdf"
+    return Response(
+        content=body,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_name}"',
+            "Cache-Control": MEDIA_CACHE_CONTROL,
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
 
 
 @router.get(
@@ -185,6 +233,13 @@ async def download_attachment(
     operator: Annotated[Operator, Depends(current_operator_for_media)],
     db: Annotated[AsyncSession, Depends(get_db)],
     variant: Annotated[str | None, Query(description="'thumb' для миниатюры")] = None,
+    download: Annotated[
+        bool,
+        Query(
+            description="Сохранить файл на диск — выставляет Content-Disposition: attachment "
+            "(иначе фото/видео стримятся inline с поддержкой Range)"
+        ),
+    ] = False,
 ) -> FileResponse:
     """Stream the stored file.
 
@@ -192,9 +247,12 @@ async def download_attachment(
     advertises ``Accept-Ranges: bytes`` and answers a ``Range`` request with
     ``206 Partial Content`` (single and multipart), which is what makes
     ``<video>``/``<audio>`` seeking work. A ``?variant=thumb`` request serves the
-    ``320 px`` JPEG preview instead of the original.
+    ``320 px`` JPEG preview instead of the original. A ``?download=1`` request
+    forces ``Content-Disposition: attachment`` so the browser stores the file
+    instead of rendering it.
     """
     attachment = await get_attachment(db, attachment_id)
+    await _ensure_chat_access(db, attachment=attachment, operator=operator)
     normalised_variant = (variant or "").strip().lower() or None
     if normalised_variant in THUMBNAIL_VARIANTS:
         normalised_variant = "thumb"
@@ -202,7 +260,9 @@ async def download_attachment(
         normalised_variant = None
 
     try:
-        response = media_service.attachment_stream(attachment, variant=normalised_variant)
+        response = media_service.attachment_stream(
+            attachment, variant=normalised_variant, download=bool(download)
+        )
     except ValueError as exc:
         if normalised_variant == "thumb" and not getattr(attachment, "thumbnail_path", None):
             raise not_found(f"Миниатюра вложения {attachment_id} не создана") from exc
@@ -218,8 +278,7 @@ async def download_attachment(
         normalised_variant,
         attachment.mime_type,
     )
-    # A media read is private client data, and the URL may carry the access token in
-    # its query string (``?token=``), so no shared cache and no referrer may keep it.
+    # Private client data — no shared cache; keep referrer off the media host.
     response.headers["Cache-Control"] = MEDIA_CACHE_CONTROL
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -233,5 +292,6 @@ __all__ = [
     "download_attachment",
     "get_attachment",
     "list_message_attachments",
+    "preview_external_pdf",
     "router",
 ]

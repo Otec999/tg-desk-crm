@@ -22,7 +22,8 @@ pydantic-settings==2.7.0
 email-validator==2.2.0
 
 # ---- Auth ----
-python-jose[cryptography]==3.3.0
+# PyJWT replaces python-jose 3.3.0 (audit H19 — unmaintained jose CVEs).
+PyJWT[crypto]==2.10.1
 # NOTE: bcrypt is pinned to 4.0.1 on purpose. passlib 1.7.4 (latest release) detects the bcrypt
 # backend version on import and emits "AttributeError: module 'bcrypt' has no attribute '__about__'"
 # / "error reading bcrypt version" with bcrypt >= 4.1. The 4.0.1 release is the last one whose
@@ -36,6 +37,11 @@ redis==5.2.1
 
 # ---- HTTP client (dual admin adapters) ----
 httpx==0.28.1
+
+# ---- Media (thumbnails for uploads; prebuilt cp312 wheel, no C toolchain) ----
+# app/services/media.py keeps Pillow optional at import time, but the live stack
+# needs it for thumbnails + width/height, so it ships with the API image.
+Pillow==11.1.0
 
 # ---- Config / misc ----
 python-dotenv==1.0.1

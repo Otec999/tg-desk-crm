@@ -77,6 +77,52 @@ def _validation_error(message: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=message)
 
 
+async def _assert_message_chat_access(db: AsyncSession, message_id: int, operator: Operator) -> None:
+    """404 for an unknown message; 403 for a message of a private «Коллеги» chat.
+
+    Merchant chat reactions stay open to every operator (shared desk); a private
+    colleague conversation's reactions belong to its members.
+    """
+    from app.models import GroupMessage
+    from app.routers._common import assert_chat_access
+    from app.routers.chats import get_chat
+
+    message = await db.get(GroupMessage, int(message_id))
+    if message is None:
+        raise _not_found(int(message_id))
+    chat = await get_chat(db, int(message.chat_id))
+    await assert_chat_access(db, chat, operator)
+
+
+async def _assert_turn_lock_for_reaction(
+    db: AsyncSession, message_id: int, operator: Operator
+) -> None:
+    """Turn Lock — block placing a reaction on a colleague's Active merchant chat."""
+    from app.models import GroupMessage
+    from app.routers.chats import get_chat, operator_display_names
+
+    message = await db.get(GroupMessage, int(message_id))
+    if message is None:
+        raise _not_found(int(message_id))
+    chat = await get_chat(db, int(message.chat_id))
+    if getattr(chat, "kind", "TELEGRAM") == "INTERNAL":
+        return
+    assignee = chat.assigned_operator_id
+    if assignee is None or int(assignee) == int(operator.id):
+        return
+    names = await operator_display_names(db, {int(assignee)})
+    locked_by = names.get(int(assignee)) or f"Operator #{int(assignee)}"
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "detail": "Chat assigned to another operator",
+            "locked_by": locked_by,
+            "assigned_operator_id": int(assignee),
+        },
+        headers={"X-Locked-By": locked_by},
+    )
+
+
 async def _current_state(
     db: AsyncSession,
     *,
@@ -126,6 +172,8 @@ async def put_reaction(
     inserting, because the database's partial unique indexes include ``emoji``
     and would otherwise allow two reactions from one person.
     """
+    await _assert_message_chat_access(db, message_id, operator)
+    await _assert_turn_lock_for_reaction(db, message_id, operator)
     try:
         result = await set_reaction(db, message_id=message_id, operator=operator, emoji=payload.emoji)
     except MessageReactionNotFoundError as exc:
@@ -164,6 +212,7 @@ async def delete_reaction(
     used to run ``message_exists`` + ``summarize_reactions`` again) and therefore
     cannot answer with a state older than its own write.
     """
+    await _assert_message_chat_access(db, message_id, operator)
     try:
         outcome = await clear_reaction(db, message_id=message_id, operator=operator)
     except MessageReactionNotFoundError as exc:
@@ -197,6 +246,7 @@ async def get_reactions(
     A message without reactions answers ``{"items": []}`` in two queries at
     most, regardless of how many emoji it carries.
     """
+    await _assert_message_chat_access(db, message_id, operator)
     result = await _current_state(db, message_id=message_id, operator=operator)
     logger.debug(
         "operator %s read %d emoji bucket(s) on message %s",

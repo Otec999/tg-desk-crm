@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import DeliveryStatus, GroupChat, GroupMessage, MessageSenderType, Operator, SLAIncident
 from app.utils import iso_z
@@ -41,6 +43,11 @@ __all__ = [
     "local_envelope",
     "sqlstate_of",
     "not_found",
+    "internal_member_chat_ids",
+    "internal_chat_member_operator_ids",
+    "assert_internal_chat_membership",
+    "assert_chat_access",
+    "operator_may_see_merchant_chat",
 ]
 
 #: Shapes :func:`to_contract_dict` can build straight from an ORM row.
@@ -188,7 +195,9 @@ def to_contract_dict(shape: str, obj: Any, **extra: Any) -> dict[str, Any]:
             "created_at": iso_or_none(obj.created_at),
             # CONTRACTS_V5 §1.3: the permission flags travel with the operator so the UI
             # can hide/disable the delete control instead of discovering a 403.
+            # Task-26 adds the edit flag alongside: same shape, same rule.
             "can_delete_messages": bool(getattr(obj, "can_delete_messages", False)),
+            "can_edit_messages": bool(getattr(obj, "can_edit_messages", False)),
             "can_export": bool(getattr(obj, "can_export", False)),
         }
 
@@ -225,6 +234,7 @@ def to_contract_dict(shape: str, obj: Any, **extra: Any) -> dict[str, Any]:
             "sender_name": obj.sender_name,
             "sender_tg_id": obj.sender_tg_id,
             "text": obj.text,
+            "client_nonce": getattr(obj, "client_nonce", None),
             "reply_to_id": obj.reply_to_id,
             "reply_to_tg_msg_id": obj.reply_to_tg_msg_id,
             "phone": obj.phone,
@@ -339,6 +349,53 @@ async def messages_out_with_reactions(
         logger.warning("summarize_reactions failed for a page of %d: %s", len(message_ids), exc)
         return serialised
 
+    client_readers_map: dict[int, list[Any]] = {}
+    try:
+        from app.services.client_reads import summarize_client_readers  # noqa: PLC0415
+
+        client_readers_map = await summarize_client_readers(db, message_ids)
+    except Exception as exc:  # noqa: BLE001 - readers are additive
+        logger.warning("summarize_client_readers failed for a page of %d: %s", len(message_ids), exc)
+
+    # Best-effort refresh: at most the 5 newest outbound messages that still lack
+    # client readers. Telegram only answers for small/recent groups anyway.
+    try:
+        from app.models import GroupChat  # noqa: PLC0415
+        from app.services.client_reads import request_participants_fetch  # noqa: PLC0415
+        from sqlalchemy import select as sa_select  # noqa: PLC0415
+
+        candidates = [
+            message
+            for message in page
+            if str(getattr(message, "sender_type", "")) == "OPERATOR"
+            and getattr(message, "tg_msg_id", None) is not None
+            and not client_readers_map.get(int(message.id))
+        ]
+        candidates.sort(key=lambda item: int(item.id), reverse=True)
+        chat_ids = {int(message.chat_id) for message in candidates[:5]}
+        tg_by_chat: dict[int, int] = {}
+        if chat_ids:
+            rows = (
+                await db.execute(
+                    sa_select(GroupChat.id, GroupChat.tg_chat_id).where(GroupChat.id.in_(sorted(chat_ids)))
+                )
+            ).all()
+            for chat_id, tg_chat_id in rows:
+                if tg_chat_id is not None:
+                    tg_by_chat[int(chat_id)] = int(tg_chat_id)
+        for message in candidates[:5]:
+            tg_chat_id = tg_by_chat.get(int(message.chat_id))
+            if tg_chat_id is None:
+                continue
+            await request_participants_fetch(
+                message_id=int(message.id),
+                chat_id=int(message.chat_id),
+                tg_chat_id=tg_chat_id,
+                tg_msg_id=int(message.tg_msg_id),
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("client-read fetch enqueue skipped: %s: %s", type(exc).__name__, exc)
+
     enriched: list[Any] = []
     for message, payload in zip(page, serialised, strict=True):
         reactions = [
@@ -348,9 +405,16 @@ async def messages_out_with_reactions(
             AttachmentOut.from_orm_attachment(row)
             for row in (getattr(message, "attachments", None) or [])
         ]
+        readers = list(client_readers_map.get(int(message.id)) or [])
         if hasattr(payload, "model_copy"):
             enriched.append(
-                payload.model_copy(update={"reactions": reactions, "attachments": attachments})
+                payload.model_copy(
+                    update={
+                        "reactions": reactions,
+                        "attachments": attachments,
+                        "client_readers": readers,
+                    }
+                )
             )
         else:  # contract-dict fallback: keep the same JSON shape
             enriched.append(
@@ -358,6 +422,10 @@ async def messages_out_with_reactions(
                     **payload,
                     "reactions": [item.model_dump(mode="json") for item in reactions],
                     "attachments": [item.model_dump(mode="json") for item in attachments],
+                    "client_readers": [
+                        item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+                        for item in readers
+                    ],
                 }
             )
     return enriched
@@ -428,6 +496,13 @@ def chat_list_item(
                 if incident is not None
                 else None
             )
+            # The «Коллеги» discriminator (contract V4 §12): the desk keeps the
+            # operator-to-operator conversations in their own section, so the client has
+            # to be able to tell them from a mirrored merchant group.
+            payload["kind"] = str(getattr(chat, "kind", "TELEGRAM") or "TELEGRAM")
+            raw_party = getattr(chat, "party_type", None)
+            party = str(raw_party).upper() if raw_party else None
+            payload["party_type"] = party if party in {"MERCHANT", "PROVIDER"} else None
             return as_contract("ChatListItem", payload)
         except Exception as exc:  # noqa: BLE001 - fall back to the contract builder
             logger.warning(
@@ -495,6 +570,144 @@ async def safe_broadcast_many(envelopes: list[tuple[str, Mapping[str, Any]]]) ->
     """Broadcast several envelopes sequentially, isolating each failure."""
     for event_type, data in envelopes:
         await safe_broadcast(event_type, data)
+
+
+async def safe_broadcast_to_operators(
+    operator_ids: Iterable[int],
+    event_type: str,
+    data: Mapping[str, Any],
+) -> int:
+    """Send one envelope to the GIVEN operators only. Returns the delivered count.
+
+    The global ``safe_broadcast`` reaches every connected operator - right for
+    presence, wrong for a call signal: an SDP offer belongs to the participants of
+    that one conversation and to nobody else.
+    """
+    try:
+        from app.ws_manager import manager
+
+        delivered = await manager.send_to_operators(
+            [int(operator_id) for operator_id in operator_ids],
+            _envelope(event_type, data),
+        )
+        return int(delivered)
+    except Exception as exc:  # noqa: BLE001 - the HTTP response must survive
+        logger.warning("WS targeted broadcast of %s failed: %s: %s", event_type, type(exc).__name__, exc)
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# Internal («Коллеги») conversation access control
+#
+# The operator-to-operator conversations (contract V4 §12) live in the very same
+# ``group_chats`` / ``group_messages`` tables with ``kind = 'INTERNAL'`` and an
+# ``InternalChatMember`` roster. ``calls.py`` has enforced membership on all of
+# its routes since the feature landed; the shared chat/message/media/search
+# routers used to prove only that the row exists, which let ANY authenticated
+# operator read, write, forward and download a colleague conversation by
+# enumerating sequential ids (IDOR — private operator traffic belongs to its
+# members). Merchant chats are intentionally visible to every operator (shared
+# queue) and stay untouched.
+
+
+async def internal_member_chat_ids(db: AsyncSession, operator_id: int) -> set[int]:
+    """Internal conversation ids ``operator_id`` is a member of (may be empty)."""
+    from app.models import InternalChatMember
+
+    rows = (
+        await db.execute(
+            select(InternalChatMember.chat_id).where(
+                InternalChatMember.operator_id == int(operator_id)
+            )
+        )
+    ).all()
+    return {int(row[0]) for row in rows}
+
+
+async def internal_chat_member_operator_ids(db: AsyncSession, chat_id: int) -> set[int]:
+    """Operator ids of the members of the internal conversation ``chat_id``.
+
+    The mirror image of :func:`internal_member_chat_ids`: that one answers
+    "which chats is THIS operator in", this one answers "who is in THIS chat".
+    Confusing the two used to broadcast a private «Коллеги» message to whatever
+    operator happened to carry the chat's id (S-6 leak) while the real members
+    never saw it — the sender must address the *roster of the chat*, never the
+    chat ids of the sender.
+    """
+    from app.models import InternalChatMember
+
+    rows = (
+        await db.execute(
+            select(InternalChatMember.operator_id).where(
+                InternalChatMember.chat_id == int(chat_id)
+            )
+        )
+    ).all()
+    return {int(row[0]) for row in rows}
+
+
+async def assert_internal_chat_membership(db: AsyncSession, chat: Any, operator: Any) -> None:
+    """Raise ``403`` when ``chat`` is INTERNAL and ``operator`` is not a member.
+
+    Non-internal (merchant) chats pass through here; assignee ACL for merchant
+    chats is enforced by :func:`assert_chat_access` (audit H12).
+    """
+    if str(getattr(chat, "kind", "TELEGRAM") or "TELEGRAM") != "INTERNAL":
+        return
+    member_ids = await internal_member_chat_ids(db, int(getattr(operator, "id", 0)))
+    if int(getattr(chat, "id", 0)) not in member_ids:
+        logger.info(
+            "internal chat %s refused for non-member operator %s",
+            getattr(chat, "id", "?"),
+            getattr(operator, "id", "?"),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Нет доступа к этому внутреннему чату",
+        )
+
+
+def operator_may_see_merchant_chat(chat: Any, operator: Any) -> bool:
+    """Assignee ACL for merchant chats (H12).
+
+    Privileged roles (admin / supervisor) see every merchant chat. Plain operators
+    only see the open queue (unassigned) and chats assigned to themselves —
+    never a colleague's Active ownership.
+    """
+    if bool(getattr(operator, "is_privileged", False)):
+        return True
+    role = str(getattr(getattr(operator, "role", None), "value", getattr(operator, "role", "")) or "")
+    if role in ("SUPERVISOR", "ADMIN"):
+        return True
+    assignee = getattr(chat, "assigned_operator_id", None)
+    if assignee is None:
+        return True
+    try:
+        return int(assignee) == int(getattr(operator, "id", 0))
+    except (TypeError, ValueError):
+        return False
+
+
+async def assert_chat_access(db: AsyncSession, chat: Any, operator: Any) -> None:
+    """Raise ``403`` when ``operator`` may not read/mutate ``chat`` (H12).
+
+    Combines internal-membership checks with merchant assignee ACL so list and
+    mutate routes cannot drift apart.
+    """
+    await assert_internal_chat_membership(db, chat, operator)
+    if str(getattr(chat, "kind", "TELEGRAM") or "TELEGRAM") == "INTERNAL":
+        return
+    if operator_may_see_merchant_chat(chat, operator):
+        return
+    logger.info(
+        "merchant chat %s refused for operator %s (assignee ACL)",
+        getattr(chat, "id", "?"),
+        getattr(operator, "id", "?"),
+    )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Нет доступа к этому чату",
+    )
 
 
 def not_found(detail: str = "Chat not found") -> HTTPException:
