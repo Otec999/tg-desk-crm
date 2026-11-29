@@ -9,9 +9,14 @@
 
 import type {
   Attachment,
+  ChatBot,
   ChatFilter,
   ChatListItem,
+  ChatNote,
+  ChatwootSyncResponse,
   DeletedMessageOut,
+  InternalCall,
+  InternalChat,
   LoginResponse,
   Message,
   MessageEdit,
@@ -23,14 +28,21 @@ import type {
   QuickReplyListResponse,
   QuickReplyUpdatePayload,
   ReactionSummary,
+  RosterItem,
+  ReportRangeDays,
+  ReportsSummary,
   SearchResponse,
   SearchSenderFilter,
   SendMessageRequest,
   ShiftStatus,
   SystemInfo,
+  TranslateResponse,
+  TranslateTargetLang,
   TxAdminPanel,
   TxLookupResponse,
+  WebSearchResponse,
 } from "./types";
+import { currentChatwootUid } from "./session";
 
 /** Response of `PATCH /api/messages/{id}` (CONTRACTS_V3 §2.3). */
 export interface EditMessageResponse {
@@ -40,38 +52,11 @@ export interface EditMessageResponse {
   edited_in_telegram: boolean;
 }
 
-/** Response of `POST /api/admin/login` (CONTRACTS_V2 §3.3). */
-export interface AdminLoginResponse {
-  access_token: string;
-  token_type: string;
-  expires_at?: string | null;
-  operator: {
-    id: number;
-    username: string;
-    display_name: string;
-    role: string;
-    shift_status: string;
-    is_active: boolean;
-    max_chats: number | null;
-    can_delete_messages: boolean;
-    can_export: boolean;
-    avatar_color: string | null;
-  };
-}
-
-/**
- * `AdminSettingsOut` — global SLA / application settings (CONTRACTS_V5 §2.2).
- *
- * Single-row `app_settings` table behind `GET|PATCH /api/admin/settings`:
- * `sla_target_seconds` is clamped to 60..86400 by the backend `CHECK`,
- * `updated_by` is `null` when nobody has saved the record yet.
- */
-export interface AdminSettings {
-  sla_enabled: boolean;
-  sla_target_seconds: number;
-  sla_reset_on_operator_reply: boolean;
-  updated_at: string;
-  updated_by: string | null;
+/** Response of `GET /api/chats/{id}/bots` (AT-MENTION-WAVE segment 2.1). */
+export interface ChatBotsResponse {
+  chat_id: number;
+  /** Server-pre-sorted (recency, then count), capped at 50. */
+  bots: ChatBot[];
 }
 
 export class ApiError extends Error {
@@ -85,9 +70,19 @@ export class ApiError extends Error {
     this.payload = payload;
   }
 
-  /** True for 401/403 — the store reacts by dropping the session. */
+  /**
+   * True only for an expired/invalid session (`401`).
+   *
+   * `403` is a permission denial, not a dead session — treating it as logout
+   * kicked operators out of the desk on a single refused edit/assign/reaction.
+   */
   get isAuthError(): boolean {
-    return this.status === 401 || this.status === 403;
+    return this.status === 401;
+  }
+
+  /** True for 403 — show a toast; do not tear down the session. */
+  get isForbidden(): boolean {
+    return this.status === 403;
   }
 
   /** True for 409 — the caller should react to the collision lock. */
@@ -96,7 +91,8 @@ export class ApiError extends Error {
   }
 }
 
-const DEFAULT_API_URL = "http://localhost:8000";
+/** Same-origin relative default — matches `session.ts` and the gateway mount. */
+const DEFAULT_API_URL = "/crm-api";
 
 function resolveApiBase(): string {
   const configured = import.meta.env.VITE_API_URL?.trim();
@@ -107,8 +103,13 @@ function resolveApiBase(): string {
 function resolveWsBase(): string {
   const configured = import.meta.env.VITE_WS_URL?.trim();
   if (configured) return configured.replace(/\/+$/, "");
-  const http = resolveApiBase().replace(/^http/, "ws");
-  return `${http}/ws`;
+  // Gateway serves the CRM socket at `/ws`, not `/crm-api/ws` (nginx 404).
+  const api = resolveApiBase();
+  if (api.startsWith("http://") || api.startsWith("https://")) {
+    const root = api.replace(/\/crm-api\/?$/, "");
+    return root.replace(/^http/, "ws") + "/ws";
+  }
+  return "/ws";
 }
 
 export const API_BASE_URL = resolveApiBase();
@@ -125,8 +126,26 @@ export interface RequestOptions {
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 
+/** B-7 — uploads get their own budget: slow, but not "until TCP gives up" slow. */
+const UPLOAD_TIMEOUT_MS = 120_000;
+
+/**
+ * Task-26 — normalise the message-permission flags on the parsed operator.
+ * Contract default is `false` for both flags, so a payload missing either one (an
+ * older backend build, a stale token) is parsed as "no elevated right". The server
+ * stays authoritative: a stale `true` surfaces as the documented `403` toast.
+ */
+export function defaultMessageFlags(operator: Operator): Operator {
+  return {
+    ...operator,
+    can_delete_messages: operator.can_delete_messages === true,
+    can_edit_messages: operator.can_edit_messages === true,
+  };
+}
+
 export class ApiClient {
   private token: string | null = null;
+  private tokenCwUid = "";
 
   constructor(private readonly baseUrl: string = API_BASE_URL) {}
 
@@ -134,8 +153,23 @@ export class ApiClient {
     return this.token;
   }
 
+  get chatwootUid(): string {
+    return this.tokenCwUid;
+  }
+
   setToken(token: string | null): void {
     this.token = token;
+    this.tokenCwUid = token ? jwtClaimString(token, "cw_uid") : "";
+  }
+
+  /** Auth headers + cookie session (HttpOnly ``tgdesk_session`` + E2 ``X-Chatwoot-Uid``). */
+  private authHeaders(extra?: Record<string, string>, anonymous = false): Record<string, string> {
+    const headers: Record<string, string> = { ...extra };
+    if (anonymous) return headers;
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    const uid = currentChatwootUid() || this.tokenCwUid;
+    if (uid) headers["X-Chatwoot-Uid"] = uid;
+    return headers;
   }
 
   /** Low-level request helper with timeout, JSON handling and typed errors. */
@@ -148,9 +182,8 @@ export class ApiClient {
       signal.addEventListener("abort", () => controller.abort(), { once: true });
     }
 
-    const headers: Record<string, string> = { Accept: "application/json" };
+    const headers = this.authHeaders({ Accept: "application/json" }, anonymous);
     if (body !== undefined) headers["Content-Type"] = "application/json";
-    if (!anonymous && this.token) headers.Authorization = `Bearer ${this.token}`;
 
     let response: Response;
     try {
@@ -160,7 +193,7 @@ export class ApiClient {
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
         mode: "cors",
-        credentials: "omit",
+        credentials: "include",
       });
     } catch (error) {
       window.clearTimeout(timer);
@@ -193,7 +226,7 @@ export class ApiClient {
   }
 
   me(): Promise<Operator> {
-    return this.request<Operator>("/api/auth/me");
+    return this.request<Operator>("/api/auth/me").then(defaultMessageFlags);
   }
 
   logout(): Promise<{ ok: boolean }> {
@@ -222,8 +255,139 @@ export class ApiClient {
   }
 
   /* ------------------------------------------------------------ chats */
-  listChats(filter: ChatFilter = "all"): Promise<{ items: ChatListItem[] }> {
-    return this.request<{ items: ChatListItem[] }>(`/api/chats?filter=${encodeURIComponent(filter)}`);
+  listChats(
+    filter: ChatFilter = "all",
+    options?: { limit?: number; offset?: number },
+  ): Promise<{ items: ChatListItem[]; has_more: boolean }> {
+    const query = new URLSearchParams({ filter });
+    if (options?.limit != null) query.set("limit", String(options.limit));
+    if (options?.offset != null) query.set("offset", String(options.offset));
+    return this.request<{ items: ChatListItem[]; has_more: boolean }>(`/api/chats?${query.toString()}`);
+  }
+
+  /** Fetch every chat page until ``has_more`` is false (audit M1). */
+  async listAllChats(filter: ChatFilter = "all", pageSize = 200): Promise<ChatListItem[]> {
+    const items: ChatListItem[] = [];
+    let offset = 0;
+    for (let page = 0; page < 50; page += 1) {
+      const response = await this.listChats(filter, { limit: pageSize, offset });
+      items.push(...(response.items ?? []));
+      if (!response.has_more) break;
+      offset += response.items?.length ?? pageSize;
+      if (!response.items?.length) break;
+    }
+    return items;
+  }
+
+  /* ------------------------------------------- «Коллеги» (contract V4 §12) */
+
+  /** Every colleague (the roster of the «Коллеги» section). */
+  roster(): Promise<{ items: RosterItem[] }> {
+    return this.request<{ items: RosterItem[] }>("/api/internal/roster");
+  }
+
+  /** My friend list. */
+  friends(): Promise<{ items: RosterItem[] }> {
+    return this.request<{ items: RosterItem[] }>("/api/internal/friends");
+  }
+
+  /** Add a colleague to my friend list. */
+  addFriend(operatorId: number): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(`/api/internal/friends/${operatorId}`, { method: "POST" });
+  }
+
+  /** Remove a colleague from my friend list. */
+  removeFriend(operatorId: number): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(`/api/internal/friends/${operatorId}`, { method: "DELETE" });
+  }
+
+  /** My internal conversations (direct + groups). */
+  internalChats(): Promise<{ items: InternalChat[] }> {
+    return this.request<{ items: InternalChat[] }>("/api/internal/chats");
+  }
+
+  /** Start (or reuse) a direct chat with a colleague. */
+  createDirectChat(operatorId: number): Promise<InternalChat> {
+    return this.request<InternalChat>("/api/internal/chats/direct", {
+      method: "POST",
+      body: { operator_id: operatorId },
+    });
+  }
+
+  /** Create a work group and add colleagues to it. */
+  createGroupChat(title: string, memberIds: number[]): Promise<InternalChat> {
+    return this.request<InternalChat>("/api/internal/chats", {
+      method: "POST",
+      body: { title, member_ids: memberIds },
+    });
+  }
+
+  /* ------------------------------------ внутренние звонки (contract V4 §13) */
+
+  /** Start a call inside an internal conversation. */
+  startCall(chatId: number, media: "voice" | "video" = "voice"): Promise<InternalCall> {
+    return this.request<InternalCall>("/api/calls", {
+      method: "POST",
+      body: { chat_id: chatId, media },
+    });
+  }
+
+  /** My current call (the incoming-call banner). */
+  activeCall(): Promise<InternalCall> {
+    return this.request<InternalCall>("/api/calls/active");
+  }
+
+  acceptCall(callId: number): Promise<InternalCall> {
+    return this.request<InternalCall>(`/api/calls/${callId}/accept`, { method: "POST" });
+  }
+
+  declineCall(callId: number): Promise<InternalCall> {
+    return this.request<InternalCall>(`/api/calls/${callId}/decline`, { method: "POST" });
+  }
+
+  hangupCall(callId: number): Promise<InternalCall> {
+    return this.request<InternalCall>(`/api/calls/${callId}/hangup`, { method: "POST" });
+  }
+
+  /** Claim exclusive media ownership for this browser tab (one tab per operator). */
+  claimCallMedia(callId: number, sessionId: string): Promise<{ granted: boolean; call_id: number; session_id: string }> {
+    return this.request<{ granted: boolean; call_id: number; session_id: string }>(`/api/calls/${callId}/media`, {
+      method: "POST",
+      body: { session_id: sessionId },
+    });
+  }
+
+  /** Relay one WebRTC signalling message (offer / answer / ICE / media / bye). */
+  signalCall(
+    callId: number,
+    kind: "offer" | "answer" | "ice" | "media" | "bye",
+    payload: Record<string, unknown> = {},
+    toOperatorId?: number | null,
+  ): Promise<{ ok: boolean; delivered?: number }> {
+    return this.request<{ ok: boolean; delivered?: number }>(`/api/calls/${callId}/signal`, {
+      method: "POST",
+      body: {
+        kind,
+        payload,
+        ...(toOperatorId != null ? { to_operator_id: toOperatorId } : {}),
+      },
+    });
+  }
+
+  /**
+   * A1 consumer (contract v2 §4 A1) — the conversation↔chat mapping.
+   *
+   * The shell publishes the open Chatwoot conversation id on our iframe
+   * (`data-cw-active-chat`), but `selectChat` needs a CRM `chat_id`. This
+   * endpoint already carries both (`chatwoot_conversation_id` is resolved
+   * server-side from `chatwoot_bindings`), so NO new endpoint is introduced and
+   * the backend is untouched.
+   *
+   * Read-only, and the same call the shell already makes: the server caches it
+   * for ~20 s, so the SPA following the operator costs no extra backend work.
+   */
+  chatwootSync(): Promise<ChatwootSyncResponse> {
+    return this.request<ChatwootSyncResponse>("/api/crm/chatwoot-sync", { timeoutMs: 8000 });
   }
 
   listMessages(chatId: number, limit = 100, beforeId?: number): Promise<MessageListResponse> {
@@ -232,8 +396,8 @@ export class ApiClient {
     return this.request<MessageListResponse>(`/api/chats/${chatId}/messages?${query.toString()}`);
   }
 
-  markRead(chatId: number): Promise<{ ok: boolean; unread_count: number }> {
-    return this.request<{ ok: boolean; unread_count: number }>(`/api/chats/${chatId}/read`, {
+  markRead(chatId: number): Promise<{ ok: boolean; unread_count: number; claimed?: boolean }> {
+    return this.request<{ ok: boolean; unread_count: number; claimed?: boolean }>(`/api/chats/${chatId}/read`, {
       method: "POST",
     });
   }
@@ -245,11 +409,65 @@ export class ApiClient {
     });
   }
 
+  /** Classify a TELEGRAM chat as MERCHANT / PROVIDER / unclassified (any operator). */
+  setChatPartyType(
+    chatId: number,
+    partyType: "MERCHANT" | "PROVIDER" | null,
+  ): Promise<ChatListItem> {
+    return this.request<ChatListItem>(`/api/chats/${chatId}/party-type`, {
+      method: "PATCH",
+      body: { party_type: partyType },
+    });
+  }
+
+  /**
+   * Smart SLA v2 Rule 4 — the «✓ Отвечено» button: resolve every PENDING SLA
+   * incident of the chat without a response time (a manual acknowledge).
+   */
+  dismissSla(chatId: number): Promise<{ ok: boolean; chat_id: number; resolved_count: number }> {
+    return this.request<{ ok: boolean; chat_id: number; resolved_count: number }>(
+      `/api/chats/${chatId}/sla/dismiss`,
+      { method: "POST" },
+    );
+  }
+
+  /* CR-12 — internal per-chat comments (operators only). */
+  listChatNotes(chatId: number): Promise<ChatNote[]> {
+    return this.request<{ items: ChatNote[] }>(`/api/chats/${chatId}/notes`).then((r) => r.items ?? []);
+  }
+
+  createChatNote(chatId: number, text: string): Promise<ChatNote> {
+    return this.request<ChatNote>(`/api/chats/${chatId}/notes`, {
+      method: "POST",
+      body: { text },
+    });
+  }
+
+  deleteChatNote(chatId: number, noteId: number): Promise<void> {
+    return this.request<{ ok: boolean }>(`/api/chats/${chatId}/notes/${noteId}`, {
+      method: "DELETE",
+    }).then(() => undefined);
+  }
+
   sendTyping(chatId: number, action: "start" | "stop"): Promise<{ ok: boolean; locked_by: string | null }> {
     return this.request<{ ok: boolean; locked_by: string | null }>(`/api/chats/${chatId}/typing`, {
       method: "POST",
       body: { action },
       timeoutMs: 8000,
+    });
+  }
+
+  /**
+   * AT-MENTION-WAVE segment 2.1 — the bots present in a group chat.
+   *
+   * `GET /api/chats/{chat_id}/bots` answers `{"chat_id", "bots": [...]}` with a
+   * server-pre-sorted roster (recency, then count) and a `mention` string the
+   * composer can insert verbatim. A chat with no bot traffic is a **200 with an
+   * empty `bots` array** (not a 404); the only 404 is an unknown `chat_id`.
+   */
+  getChatBots(chatId: number): Promise<ChatBot[]> {
+    return this.request<ChatBotsResponse>(`/api/chats/${chatId}/bots`).then((response) => {
+      return Array.isArray(response?.bots) ? response.bots : [];
     });
   }
 
@@ -291,12 +509,24 @@ export class ApiClient {
    *
    * The Content-Type header is deliberately left unset so the browser appends its own
    * multipart boundary; setting it manually corrupts the request body.
+   *
+   * B-7 — the request carries a generous but *bounded* timeout (every other call
+   * goes through `request()`, which defaults to 20 s): a stalled upload used to
+   * keep `sending: true` — disabling the composer — until the browser's own
+   * multi-minute TCP timeout.
+   *
+   * B-3 — `clientNonce` makes the upload idempotent: a client retry after a lost
+   * response replays the original message instead of re-uploading and
+   * re-sending every file to the merchant a second time (the text path has had
+   * this since §3.4).
    */
   async uploadAttachment(
     chatId: number,
     files: File[],
     text?: string,
     replyToId?: number | null,
+    clientNonce?: string,
+    replyQuote?: string | null,
   ): Promise<Message[]> {
     if (files.length === 0) throw new ApiError(400, "Не выбран ни один файл");
 
@@ -304,18 +534,29 @@ export class ApiClient {
     for (const file of files) form.append("files", file, file.name);
     if (text && text.trim().length > 0) form.append("text", text);
     if (replyToId != null) form.append("reply_to_id", String(replyToId));
+    if (replyQuote && replyQuote.trim().length > 0) form.append("reply_quote", replyQuote.trim().slice(0, 512));
+    if (clientNonce) form.append("client_nonce", clientNonce);
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS);
 
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}/api/chats/${chatId}/attachments`, {
         method: "POST",
-        headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+        headers: this.authHeaders(),
         body: form,
         mode: "cors",
-        credentials: "omit",
+        credentials: "include",
+        signal: controller.signal,
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        throw new ApiError(408, "Загрузка не завершилась вовремя — сервер не ответил.");
+      }
       throw new ApiError(0, "Нет связи с сервером. Запущен ли uvicorn на :8000?");
+    } finally {
+      window.clearTimeout(timer);
     }
 
     const rawText = await response.text();
@@ -333,20 +574,92 @@ export class ApiClient {
   }
 
   /**
-   * Builds an absolute media URL carrying the bearer token as a query parameter.
+   * Absolute media URL **without** embedding the JWT.
    *
-   * `<img src>` cannot attach an Authorization header, so the backend accepts `?token=`
-   * as a fallback for media reads (CONTRACTS_V2 §3.1). Handles relative paths, absolute
-   * URLs, and URLs that already carry a query string (`?variant=thumb` -> `&token=`).
+   * Audit fix: long-lived session tokens must not appear in `?token=` (history,
+   * proxy logs, screen captures). Same-origin media is loaded via
+   * {@link fetchMediaBlob} with an `Authorization` header; the backend still
+   * accepts `?token=` as a legacy fallback but the SPA no longer emits it.
+   *
+   * Third-party absolute URLs (CDN / provider hotlinks) are returned verbatim —
+   * never receive our bearer.
    */
   mediaUrl(url: string): string {
     if (!url) return url;
-    const absolute = /^https?:\/\//i.test(url)
-      ? url
-      : `${this.baseUrl}${url.startsWith("/") ? url : `/${url}`}`;
-    if (!this.token) return absolute;
+    const isRelative = /^https?:\/\//i.test(url) === false;
+    if (isRelative) {
+      return `${this.baseUrl}${url.startsWith("/") ? url : `/${url}`}`;
+    }
+    return url;
+  }
+
+  /** True when `url` targets our API base (needs the bearer header). */
+  isApiMediaUrl(url: string): boolean {
+    if (!url) return false;
+    if (url.startsWith("blob:") || url.startsWith("data:")) return false;
+    const absolute = this.mediaUrl(url);
+    return absolute.startsWith(this.baseUrl);
+  }
+
+  /**
+   * Same absolute URL plus `download=1` (no JWT in the query string).
+   * Prefer {@link fetchMediaBlob} + a local object-URL for the actual download.
+   */
+  mediaDownloadUrl(url: string): string {
+    const absolute = this.mediaUrl(url);
+    if (!absolute) return absolute;
     const separator = absolute.includes("?") ? "&" : "?";
-    return `${absolute}${separator}token=${encodeURIComponent(this.token)}`;
+    return `${absolute}${separator}download=1`;
+  }
+
+  /**
+   * Fetch a media body with `Authorization: Bearer` (never `?token=`).
+   * Third-party / blob / data URLs are fetched without credentials.
+   */
+  async fetchMediaBlob(url: string, options?: { download?: boolean }): Promise<Blob> {
+    if (!url) throw new ApiError(400, "Пустой URL вложения");
+    if (url.startsWith("blob:") || url.startsWith("data:")) {
+      const response = await fetch(url);
+      if (!response.ok) throw new ApiError(response.status, `HTTP ${response.status}`);
+      return response.blob();
+    }
+
+    const absolute = options?.download ? this.mediaDownloadUrl(url) : this.mediaUrl(url);
+    const headers =
+      this.isApiMediaUrl(url) ? this.authHeaders() : ({} as Record<string, string>);
+
+    let response: Response;
+    try {
+      response = await fetch(absolute, {
+        method: "GET",
+        headers,
+        mode: "cors",
+        credentials: this.isApiMediaUrl(url) ? "include" : "omit",
+      });
+    } catch {
+      throw new ApiError(0, "Нет связи с сервером при загрузке вложения.");
+    }
+
+    if (!response.ok) {
+      throw new ApiError(response.status, `HTTP ${response.status}`);
+    }
+    return response.blob();
+  }
+
+  /**
+   * Pull an external PDF through the CRM proxy and return a typed blob for
+   * Chrome's iframe PDF viewer (`blob:` is same-origin and not XFO-blocked).
+   */
+  async fetchExternalPdfBlob(pdfUrl: string): Promise<Blob> {
+    const trimmed = pdfUrl.trim();
+    if (!trimmed) throw new ApiError(400, "Пустой URL PDF");
+    const path = `/api/media/link-preview/pdf?url=${encodeURIComponent(trimmed)}`;
+    const blob = await this.fetchMediaBlob(path);
+    if (blob.type && !/pdf/i.test(blob.type) && blob.type !== "application/octet-stream") {
+      // Some stacks omit mime; still accept empty type when the proxy succeeded.
+      if (blob.type) throw new ApiError(400, "Ответ не является PDF");
+    }
+    return blob.type ? blob : new Blob([blob], { type: "application/pdf" });
   }
 
   /* --------------------------------------------- CONTRACTS_V2 — reactions */
@@ -433,40 +746,21 @@ export class ApiClient {
     return this.request<SearchResponse>(`/api/search?${query.toString()}`, { signal: params.signal });
   }
 
-  /* ------------------------------------------------- CONTRACTS_V2 — admin */
-
-  adminLogin(username: string, password: string): Promise<AdminLoginResponse> {
-    return this.request<AdminLoginResponse>("/api/admin/login", {
-      method: "POST",
-      body: { username, password },
-      anonymous: true,
-    });
-  }
-
-  /* ---------------------------------- CONTRACTS_V5 §2 — SLA app settings */
-
   /**
-   * `GET /api/admin/settings` — global application / SLA settings
-   * (CONTRACTS_V5 §2.2). Administrator token only.
+   * Ecosystem E4a — `GET /api/crm/web-search?q=<term>`: the read-only
+   * entity-level web-conversation feed for the Ctrl+K «Веб» segment (title /
+   * contact-name match, cap 25, backend degrades to `[]` — never a 5xx).
    *
-   * The backend answers a flat `AdminSettingsOut` object, never a wrapper, so it
-   * is returned as-is and the caller validates the fields it depends on.
+   * `q` goes through `URLSearchParams` (percent-encoding, same contract as
+   * `searchMessages`); the 5 s budget matches the backend's CW call budget and
+   * is independent of the SPA's debounce (250 ms). A short term must never be
+   * sent (the backend answers `[]` anyway — the client skips the round-trip).
    */
-  adminGetSettings(): Promise<AdminSettings> {
-    return this.request<AdminSettings>("/api/admin/settings");
-  }
-
-  /**
-   * `PATCH /api/admin/settings` — partial update of the same record (§2.2).
-   *
-   * Only the keys present in `payload` are sent, so an untouched field is never
-   * overwritten. The response is the full, freshly stored `AdminSettingsOut`.
-   */
-  adminUpdateSettings(payload: Partial<AdminSettings>): Promise<AdminSettings> {
-    return this.request<AdminSettings>("/api/admin/settings", {
-      method: "PATCH",
-      body: payload,
-      timeoutMs: 15_000,
+  webSearch(params: { q: string; signal?: AbortSignal }): Promise<WebSearchResponse> {
+    const query = new URLSearchParams({ q: params.q });
+    return this.request<WebSearchResponse>(`/api/crm/web-search?${query.toString()}`, {
+      signal: params.signal,
+      timeoutMs: 5_000,
     });
   }
 
@@ -543,6 +837,102 @@ export class ApiClient {
       timeoutMs: 15_000,
     });
   }
+
+  /* ---------------------------------------------- SG-7c — reports (§reports) */
+
+  /**
+   * `GET /api/reports/summary` — KPI dashboard payload for the «Отчёты» page.
+   *
+   * `days` is one of 1 | 7 | 30 (the backend answers `422` otherwise) and
+   * `operator_id`, when given, narrows every aggregate to that operator. The
+   * bearer header is attached by `request()`, exactly like the other CRM calls.
+   */
+  reportsSummary(days: ReportRangeDays, operatorId?: number): Promise<ReportsSummary> {
+    const query = new URLSearchParams({ days: String(days) });
+    if (operatorId !== undefined) query.set("operator_id", String(operatorId));
+    return this.request<ReportsSummary>(`/api/reports/summary?${query.toString()}`, {
+      timeoutMs: 30_000,
+    });
+  }
+
+  /**
+   * `GET /api/reports/export` — CSV download as a `Blob` (ADMIN/SUPERVISOR only).
+   *
+   * Deliberately does **not** go through `request()`: that helper parses the body
+   * as text/JSON, which would corrupt the binary payload and swallow the
+   * `Content-Type`/`Content-Disposition` headers the caller needs. Auth and the
+   * error contract (`403` for an OPERATOR, `401` for an expired token) are kept
+   * identical, so `ApiError.isAuthError` still drives the session redirect.
+   */
+  /** `POST /api/translate` — MyMemory proxy for the composer draft translator. */
+  translateDraft(payload: {
+    text: string;
+    targetLang: TranslateTargetLang;
+    sourceLang?: string;
+  }): Promise<TranslateResponse> {
+    return this.request<TranslateResponse>("/api/translate", {
+      method: "POST",
+      body: {
+        text: payload.text,
+        target_lang: payload.targetLang,
+        ...(payload.sourceLang ? { source_lang: payload.sourceLang } : {}),
+      },
+      timeoutMs: 12_000,
+    });
+  }
+
+  async reportsExportCsv(days: ReportRangeDays, operatorId?: number): Promise<Blob> {
+    const query = new URLSearchParams({ days: String(days) });
+    if (operatorId !== undefined) query.set("operator_id", String(operatorId));
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 60_000);
+
+    let response: Response;
+    try {
+      response = await fetch(`${this.baseUrl}/api/reports/export?${query.toString()}`, {
+        method: "GET",
+        headers: this.authHeaders({ Accept: "text/csv" }),
+        signal: controller.signal,
+        mode: "cors",
+        credentials: "include",
+      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        throw new ApiError(408, "Экспорт не завершился вовремя — сервер не ответил.");
+      }
+      throw new ApiError(0, "Нет связи с сервером. Запущен ли uvicorn на :8000?");
+    } finally {
+      window.clearTimeout(timer);
+    }
+
+    if (!response.ok) {
+      // Error bodies are JSON even though the success body is CSV.
+      const raw = await response.text();
+      const data: unknown = raw ? safeJsonParse(raw) : null;
+      if (response.status === 403) {
+        throw new ApiError(403, extractDetail(data) ?? "Недостаточно прав для экспорта отчёта.");
+      }
+      throw new ApiError(response.status, extractDetail(data) ?? `HTTP ${response.status}`, data);
+    }
+
+    return response.blob();
+  }
+}
+
+/** Unverified JWT payload read — used only to echo our own ``cw_uid`` claim. */
+function jwtClaimString(jwt: string, claim: string): string {
+  try {
+    const parts = jwt.split(".");
+    if (parts.length < 2) return "";
+    const padded = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const pad = padded.length % 4 === 0 ? "" : "=".repeat(4 - (padded.length % 4));
+    const json = JSON.parse(atob(padded + pad)) as Record<string, unknown>;
+    const value = json[claim];
+    return typeof value === "string" ? value.trim().toLowerCase() : "";
+  } catch {
+    return "";
+  }
 }
 
 function safeJsonParse(text: string): unknown {
@@ -553,14 +943,25 @@ function safeJsonParse(text: string): unknown {
   }
 }
 
+/** Strip HTML / truncate so secondary API errors never render raw markup (audit M8). */
+function sanitizeClientDetail(raw: string): string {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.includes("<html") || lower.includes("<!doctype") || lower.includes("<body")) {
+    return "Server returned an HTML error page";
+  }
+  if (trimmed.length > 240) return `${trimmed.slice(0, 240)}…`;
+  return trimmed;
+}
+
 function extractDetail(data: unknown): string | null {
-  if (typeof data === "string") return data;
+  if (typeof data === "string") return sanitizeClientDetail(data);
   if (data && typeof data === "object" && "detail" in data) {
     const detail = (data as { detail: unknown }).detail;
-    if (typeof detail === "string") return detail;
+    if (typeof detail === "string") return sanitizeClientDetail(detail);
     if (Array.isArray(detail)) {
       const first = detail[0] as { msg?: string } | undefined;
-      return first?.msg ?? "Validation error";
+      return sanitizeClientDetail(first?.msg ?? "Validation error");
     }
   }
   return null;

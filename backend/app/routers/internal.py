@@ -31,6 +31,35 @@ WORKER_STATUS_KEY: Final[str] = "worker:status"
 REDIS_PROBE_TIMEOUT_S: Final[float] = 1.5
 #: Number of live background tasks that counts as "the SLA engine is ticking".
 SLA_TICKER_TASK: Final[str] = "sla_ticker"
+#: Supervisor broadcast may only fan out known server→client event types
+#: (audit M7). Deny-by-default — raw/custom types are rejected.
+SUPERVISOR_BROADCAST_ALLOWLIST: Final[frozenset[str]] = frozenset(
+    {
+        "CONNECTED",
+        "NEW_MESSAGE",
+        "MESSAGE_DELETED",
+        "MESSAGE_EDITED",
+        "MESSAGE_STATUS",
+        "MESSAGE_MEDIA",
+        "MESSAGE_FORWARDED",
+        "MESSAGE_REACTION",
+        "MESSAGE_REACTION_REMOVED",
+        "MESSAGE_CLIENT_READERS",
+        "SLA_UPDATE",
+        "SLA_RESOLVED",
+        "TYPING_LOCK",
+        "TYPING_UNLOCK",
+        "SHIFT_CHANGED",
+        "OPERATOR_PRESENCE",
+        "CHAT_ASSIGNED",
+        "CHAT_NOTE",
+        "CHAT_NOTE_DELETED",
+        "CHAT_VIEWERS",
+        "QUICK_REPLIES_UPDATED",
+        "ERROR",
+        "PONG",
+    }
+)
 
 
 async def _probe_redis() -> tuple[bool, dict[str, Any]]:
@@ -96,6 +125,21 @@ def _sla_ticking(request: Request | None = None) -> bool:
     return True
 
 
+def _presence_mirror_stats() -> dict[str, int]:
+    """CRM→Chatwoot presence-mirror counters (Ecosystem E2, additive field).
+
+    Resilient by design: a broken/missing service yields an empty dict so the
+    status card (top bar) never fails because of the mirror.
+    """
+    try:
+        from app.services import presence_mirror
+
+        return presence_mirror.get_stats()
+    except Exception:  # noqa: BLE001 - read-only diagnostics must always answer
+        logger.debug("presence mirror stats unavailable")
+        return {}
+
+
 @router.post(
     "/internal/broadcast",
     response_model=BroadcastOut,
@@ -124,6 +168,12 @@ async def internal_broadcast(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="event.type is required and must be a non-empty string",
         )
+    normalised_type = event_type.strip().upper()
+    if normalised_type not in SUPERVISOR_BROADCAST_ALLOWLIST:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"event.type {normalised_type!r} is not in the supervisor broadcast allowlist",
+        )
     if "data" not in event:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -135,13 +185,20 @@ async def internal_broadcast(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="event.data must be an object",
         )
+    # Tighten payload: drop oversized / unexpected top-level keys that are not
+    # part of a WS data object (audit M7 — deny by default beyond allowlist type).
+    if len(data) > 64:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="event.data has too many keys",
+        )
 
     # The envelope is forwarded as-is (§3.7); safe_broadcast stamps ``ts``.
-    delivered = await safe_broadcast(event_type.strip(), data)
+    delivered = await safe_broadcast(normalised_type, data)
     logger.info(
         "supervisor %s broadcast %s to %s (delivered=%s)",
         getattr(operator, "id", None),
-        event_type.strip(),
+        normalised_type,
         getattr(payload, "target", "ALL"),
         delivered,
     )
@@ -166,6 +223,7 @@ async def system_info(
         "ws_clients": _ws_clients(),
         "workers": workers,
         "sla_ticking": _sla_ticking(request),
+        "chatwoot_presence_mirror": _presence_mirror_stats(),
     }
     logger.debug("system info requested by operator %s: %s", getattr(operator, "id", None), payload)
     return as_contract("SystemInfoOut", payload)
