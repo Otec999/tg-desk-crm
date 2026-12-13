@@ -1,4 +1,4 @@
-[English](README_EN.md) | [Русский](README.md) | **Azərbaycan**
+[English](README_EN.md) · [Русский](README.md) · **Azərbaycan**
 
 <div align="center">
 
