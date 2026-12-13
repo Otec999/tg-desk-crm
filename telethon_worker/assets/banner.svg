@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="260" viewBox="0 0 1280 260" role="img" aria-labelledby="title desc">
+  <title id="title">tg-desk-crm</title>
+  <desc id="desc">Shared Telegram support desk: queue, SLA, search, and roles.</desc>
+  <rect width="1280" height="260" fill="#eff1f5"/>
+  <rect width="1280" height="6" fill="#8839ef"/>
+  <text x="64" y="78" fill="#8839ef" font-family="Segoe UI, Noto Sans, DejaVu Sans, sans-serif" font-size="14" letter-spacing="4">OTEC</text>
+  <text x="60" y="150" fill="#4c4f69" font-family="Segoe UI, Noto Sans, DejaVu Sans, sans-serif" font-size="56">tg-desk-crm</text>
+  <text x="64" y="198" fill="#137980" font-family="Segoe UI, Noto Sans, DejaVu Sans, sans-serif" font-size="22">Shared Telegram support desk: queue, SLA, search, and roles.</text>
+</svg>

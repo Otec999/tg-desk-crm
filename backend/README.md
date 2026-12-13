@@ -1,3 +1,5 @@
+<img src="./assets/banner.svg" width="100%" alt="tg-desk-crm">
+
 # TG-Desk CRM — Backend
 
 FastAPI service that powers the Telegram support desk: live group chats, an SLA

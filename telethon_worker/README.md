@@ -1,3 +1,5 @@
+<img src="./assets/banner.svg" width="100%" alt="tg-desk-crm">
+
 # Telethon ⇄ Redis bridge worker (`telethon_worker/`)
 
 A long-lived Python process that logs in to the **corporate Telegram account** as a

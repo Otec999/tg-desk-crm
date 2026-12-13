@@ -1,3 +1,5 @@
+<img src="./assets/banner.svg" width="100%" alt="tg-desk-crm">
+
 [English](README_EN.md) · [Русский](README.md) · **Azərbaycan**
 
 <div align="center">
