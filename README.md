@@ -1,3 +1,5 @@
+[English](README_EN.md) | **Русский** | [Azərbaycan](README_AZ.md)
+
 <div align="center">
 
 # 💬 TG-Desk CRM
